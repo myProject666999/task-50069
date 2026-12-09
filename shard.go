@@ -1,0 +1,196 @@
+package batchsum
+
+import "fmt"
+
+// Shard consumes one shard's byte stream in arbitrary chunks.
+//
+// A Shard is not safe for concurrent use; feed its chunks from one goroutine.
+// Distinct shards may run concurrently.
+//
+// A shard can be interrupted and re-sent from the beginning: bytes at or before
+// the high-water mark of already-processed input are skipped, so no line is
+// counted twice no matter where the resend begins.
+type Shard struct {
+	agg   *Aggregator
+	index int
+	st    *shardState
+
+	pos    int64 // absolute offset of the next unconsumed stream byte
+	lineNo int64 // most recently completed line number
+
+	buf []byte // partial line carried between chunks
+
+	// oversize is set while the current partial line already exceeds the
+	// limit; the remainder is skipped up to the next newline.
+	oversize    bool
+	oversizeOff int64
+}
+
+// NewShard starts a session for one shard. Indices are unique and in
+// [0,65535]; a smaller index ranks earlier.
+func (a *Aggregator) NewShard(index int) (*Shard, error) {
+	if index < 0 || index > maxShardIndex {
+		return nil, fmt.Errorf("batchsum: shard index %d out of range [0,%d]", index, maxShardIndex)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.finalized {
+		return nil, fmt.Errorf("batchsum: aggregator already finalized")
+	}
+	s := a.shards[index]
+	if s == nil {
+		s = &shardState{}
+		a.shards[index] = s
+	}
+	if s.complete {
+		return nil, ErrShardComplete
+	}
+	return &Shard{agg: a, index: index, st: s}, nil
+}
+
+// Write consumes chunk, folding every complete line. chunk is never retained.
+func (s *Shard) Write(chunk []byte) error {
+	if s.st.complete {
+		return ErrShardComplete
+	}
+	if skip := s.st.processed - s.pos; skip > 0 {
+		if skip >= int64(len(chunk)) {
+			s.pos += int64(len(chunk))
+			return nil
+		}
+		chunk = chunk[skip:]
+		s.pos += skip
+	}
+	if s.oversize {
+		idx := indexByte(chunk, '\n')
+		if idx < 0 {
+			s.pos += int64(len(chunk))
+			return nil
+		}
+		s.pos += int64(idx + 1)
+		chunk = chunk[idx+1:]
+		s.oversize = false
+		s.emitDiag(s.oversizeOff, ReasonLineTooLong)
+	}
+	return s.consume(chunk)
+}
+
+func (s *Shard) consume(chunk []byte) error {
+	for len(chunk) > 0 {
+		if len(s.buf) == 0 {
+			start := s.pos
+			idx := indexByte(chunk, '\n')
+			if idx >= 0 {
+				line := chunk[:idx]
+				s.pos += int64(idx + 1)
+				chunk = chunk[idx+1:]
+				if len(line) > MaxLineBytes {
+					s.emitDiag(start, ReasonLineTooLong)
+					continue
+				}
+				if err := s.foldLine(line, start); err != nil {
+					return err
+				}
+				continue
+			}
+			// No newline left. Keep the tail unless it is already too long.
+			if len(chunk) > MaxLineBytes+1 {
+				s.oversize = true
+				s.oversizeOff = start
+				s.pos += int64(len(chunk))
+				return nil
+			}
+			s.buf = append(s.buf, chunk...)
+			s.pos += int64(len(chunk))
+			return nil
+		}
+		// Continue a line split across chunks.
+		start := s.pos - int64(len(s.buf))
+		idx := indexByte(chunk, '\n')
+		if idx < 0 {
+			s.buf = append(s.buf, chunk...)
+			s.pos += int64(len(chunk))
+			if len(s.buf) > MaxLineBytes+1 {
+				s.oversize = true
+				s.oversizeOff = start
+				s.buf = s.buf[:0]
+			}
+			return nil
+		}
+		s.buf = append(s.buf, chunk[:idx]...)
+		s.pos += int64(idx + 1)
+		chunk = chunk[idx+1:]
+		line := s.buf
+		if len(line) > MaxLineBytes {
+			s.buf = s.buf[:0]
+			s.emitDiag(start, ReasonLineTooLong)
+			continue
+		}
+		err := s.foldLine(line, start)
+		s.buf = s.buf[:0]
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Shard) emitDiag(offset int64, reason Reason) {
+	s.lineNo++
+	s.agg.onDiag(Diag{Shard: s.index, Line: s.lineNo, Offset: offset, Reason: reason})
+}
+
+func (s *Shard) foldLine(line []byte, start int64) error {
+	s.lineNo++
+	var rec lineRec
+	if !validLine(line) {
+		s.agg.onDiag(Diag{Shard: s.index, Line: s.lineNo, Offset: start, Reason: ReasonInvalidJSON})
+		return nil
+	}
+	if reason := parseLine(line, &rec); reason != "" {
+		s.agg.onDiag(Diag{Shard: s.index, Line: s.lineNo, Offset: start, Reason: reason})
+		return nil
+	}
+	return s.agg.fold(&rec, position{shard: int64(s.index), line: s.lineNo})
+}
+
+// Close marks the shard complete, folding any unterminated trailing line, and
+// triggers finalization once every shard has closed.
+func (s *Shard) Close() error {
+	if s.st.complete {
+		return nil
+	}
+	if s.oversize {
+		s.emitDiag(s.oversizeOff, ReasonLineTooLong)
+		s.oversize = false
+	}
+	if len(s.buf) > 0 {
+		line := s.buf
+		start := s.pos - int64(len(line))
+		s.buf = s.buf[:0]
+		if len(line) > MaxLineBytes {
+			s.emitDiag(start, ReasonLineTooLong)
+		} else if err := s.foldLine(line, start); err != nil {
+			return err
+		}
+	}
+	s.st.processed = s.pos
+	s.st.complete = true
+	return s.agg.shardClosed()
+}
+
+// Abort discards this session without marking the shard complete. Lines already
+// folded in stay folded in; a resend resumes from the high-water mark.
+func (s *Shard) Abort() {
+	s.buf = s.buf[:0]
+	s.oversize = false
+}
+
+func indexByte(b []byte, c byte) int {
+	for i := 0; i < len(b); i++ {
+		if b[i] == c {
+			return i
+		}
+	}
+	return -1
+}
