@@ -45,7 +45,9 @@ func (a *Aggregator) NewShard(index int) (*Shard, error) {
 	if s.complete {
 		return nil, ErrShardComplete
 	}
-	return &Shard{agg: a, index: index, st: s}, nil
+	// Resume line numbering from the snapshot so a continued stream keeps the
+	// original positions.
+	return &Shard{agg: a, index: index, st: s, lineNo: s.lineNo}, nil
 }
 
 // Write consumes chunk, folding every complete line. chunk is never retained.
@@ -140,23 +142,31 @@ func (s *Shard) emitDiag(offset int64, reason Reason) {
 	s.agg.onDiag(Diag{Shard: s.index, Line: s.lineNo, Offset: offset, Reason: reason})
 }
 
+// foldLine folds one complete line and advances the processed high-water mark
+// only once the line is fully handled, so an interrupted or failed fold never
+// loses a line on resume.
 func (s *Shard) foldLine(line []byte, start int64) error {
 	s.lineNo++
-	// Record the high-water mark at the line boundary so a resend that starts
-	// mid-stream still skips every fully processed line.
+	var rec lineRec
+	var err error
+	switch {
+	case !validLine(line):
+		s.agg.onDiag(Diag{Shard: s.index, Line: s.lineNo, Offset: start, Reason: ReasonInvalidJSON})
+	default:
+		if reason := parseLine(line, &rec); reason != "" {
+			s.agg.onDiag(Diag{Shard: s.index, Line: s.lineNo, Offset: start, Reason: reason})
+			break
+		}
+		err = s.agg.fold(&rec, position{shard: int64(s.index), line: s.lineNo})
+	}
+	if err != nil {
+		return err
+	}
 	if end := start + int64(len(line)) + 1; end > s.st.processed {
 		s.st.processed = end
+		s.st.lineNo = s.lineNo
 	}
-	var rec lineRec
-	if !validLine(line) {
-		s.agg.onDiag(Diag{Shard: s.index, Line: s.lineNo, Offset: start, Reason: ReasonInvalidJSON})
-		return nil
-	}
-	if reason := parseLine(line, &rec); reason != "" {
-		s.agg.onDiag(Diag{Shard: s.index, Line: s.lineNo, Offset: start, Reason: reason})
-		return nil
-	}
-	return s.agg.fold(&rec, position{shard: int64(s.index), line: s.lineNo})
+	return nil
 }
 
 // Close marks the shard complete, folding any unterminated trailing line, and
@@ -180,6 +190,7 @@ func (s *Shard) Close() error {
 		}
 	}
 	s.st.processed = s.pos
+	s.st.lineNo = s.lineNo
 	s.st.complete = true
 	return s.agg.shardClosed()
 }
@@ -192,8 +203,9 @@ func (s *Shard) Restart() {
 	s.pos = 0
 	s.buf = s.buf[:0]
 	s.oversize = false
-	// s.lineNo is intentionally kept: the skipped prefix's lines were already
-	// counted, so replay continues the numbering.
+	// Continue numbering from what was already processed: a replay skips the
+	// processed prefix and must not reuse its line numbers.
+	s.lineNo = s.st.lineNo
 }
 
 // Abort discards this session without marking the shard complete. Lines already

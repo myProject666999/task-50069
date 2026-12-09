@@ -54,6 +54,33 @@ func (u *usageVal) bigValue() *big.Int {
 	return big.NewInt(u.v)
 }
 
+// int64Exact reports the value when it is exactly representable in an int64.
+func (u *usageVal) int64Exact() (int64, bool) {
+	if u.big == nil {
+		return u.v, true
+	}
+	if u.big.IsInt64() {
+		return u.big.Int64(), true
+	}
+	return 0, false
+}
+
+// setString replaces u with the decimal integer in s.
+func (u *usageVal) setString(s string) bool {
+	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
+		u.v = v
+		u.big = nil
+		return true
+	}
+	b, ok := new(big.Int).SetString(s, 10)
+	if !ok {
+		return false
+	}
+	u.v = 0
+	u.big = b
+	return true
+}
+
 func (u *usageVal) addBig(b *big.Int) {
 	if u.big == nil {
 		u.big = new(big.Int).SetInt64(u.v)

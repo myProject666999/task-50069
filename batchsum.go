@@ -15,7 +15,6 @@ package batchsum
 
 import (
 	"errors"
-	"hash/maphash"
 	"math/big"
 	"runtime"
 	"sync"
@@ -107,7 +106,7 @@ type Aggregator struct {
 	stripes []*stripe
 	emit    func(Result) error
 	onDiag  func(Diag)
-	seed    maphash.Seed
+	seed    uint64
 	spool   *spool
 
 	mu           sync.Mutex
@@ -130,6 +129,13 @@ type shardState struct {
 
 // New creates an empty Aggregator.
 func New(opt Options) (*Aggregator, error) {
+	return newAggregator(opt, 0, nil)
+}
+
+// newAggregator builds an aggregator. forcedStripes overrides opt.Stripes when
+// non-zero (used by LoadState to match the snapshot); spoolOverride, when
+// non-nil, replaces the freshly opened spool.
+func newAggregator(opt Options, forcedStripes int, spoolOverride func(string) (*spool, func() error, error)) (*Aggregator, error) {
 	emit := opt.Emit
 	if emit == nil {
 		emit = func(Result) error { return nil }
@@ -138,7 +144,10 @@ func New(opt Options) (*Aggregator, error) {
 	if onDiag == nil {
 		onDiag = func(Diag) {}
 	}
-	n := opt.Stripes
+	n := forcedStripes
+	if n <= 0 {
+		n = opt.Stripes
+	}
 	if n <= 0 {
 		n = 8 * runtime.GOMAXPROCS(0)
 		if n < 8 {
@@ -155,14 +164,18 @@ func New(opt Options) (*Aggregator, error) {
 	a := &Aggregator{
 		emit:         emit,
 		onDiag:       onDiag,
-		seed:         maphash.MakeSeed(),
+		seed:         uint64(defaultHashSeed),
 		shards:       make(map[int]*shardState),
 		autoFinalize: opt.AutoFinalize,
 	}
 	for i := 0; i < p; i++ {
 		a.stripes = append(a.stripes, newStripe(a.seed))
 	}
-	sp, cleanup, err := openSpool(opt.SpoolDir)
+	open := openSpool
+	if spoolOverride != nil {
+		open = spoolOverride
+	}
+	sp, cleanup, err := open(opt.SpoolDir)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +197,7 @@ func (a *Aggregator) Close() error {
 	return nil
 }
 
-func (a *Aggregator) hashID(id []byte) uint64 { return maphash.Bytes(a.seed, id) }
+func (a *Aggregator) hashID(id []byte) uint64 { return stableHash(a.seed, id) }
 
 func (a *Aggregator) stripeFor(h uint64) *stripe {
 	return a.stripes[(h>>40)&uint64(len(a.stripes)-1)]

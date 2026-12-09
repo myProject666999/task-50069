@@ -1,7 +1,6 @@
 package batchsum
 
 import (
-	"hash/maphash"
 	"sync"
 )
 
@@ -30,7 +29,7 @@ type bucket struct {
 // arena. Reply bodies are never in memory; they live on the spool.
 type stripe struct {
 	mu   sync.Mutex
-	seed maphash.Seed
+	seed uint64
 
 	bucks []bucket
 	n     int
@@ -56,7 +55,7 @@ type stripe struct {
 	overflowCounts map[int64]int64
 }
 
-func newStripe(seed maphash.Seed) *stripe {
+func newStripe(seed uint64) *stripe {
 	return &stripe{seed: seed, bucks: make([]bucket, bucketN)}
 }
 
@@ -143,7 +142,7 @@ func (s *stripe) rehash(bi, size int) {
 			continue
 		}
 		idx := int(v - 1)
-		h := maphash.Bytes(s.seed, s.idAt(idx))
+		h := stableHash(s.seed, s.idAt(idx))
 		i := (h >> 16) & mask
 		for b.slots[i] != 0 {
 			i = (i + 1) & mask
