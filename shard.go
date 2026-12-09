@@ -142,6 +142,11 @@ func (s *Shard) emitDiag(offset int64, reason Reason) {
 
 func (s *Shard) foldLine(line []byte, start int64) error {
 	s.lineNo++
+	// Record the high-water mark at the line boundary so a resend that starts
+	// mid-stream still skips every fully processed line.
+	if end := start + int64(len(line)) + 1; end > s.st.processed {
+		s.st.processed = end
+	}
 	var rec lineRec
 	if !validLine(line) {
 		s.agg.onDiag(Diag{Shard: s.index, Line: s.lineNo, Offset: start, Reason: ReasonInvalidJSON})
@@ -177,6 +182,18 @@ func (s *Shard) Close() error {
 	s.st.processed = s.pos
 	s.st.complete = true
 	return s.agg.shardClosed()
+}
+
+// Restart prepares the session for a shard that is being re-sent from the
+// beginning after an interruption. It resets the read position to the start of
+// the stream; subsequent bytes skip everything already processed, so lines are
+// never counted twice.
+func (s *Shard) Restart() {
+	s.pos = 0
+	s.buf = s.buf[:0]
+	s.oversize = false
+	// s.lineNo is intentionally kept: the skipped prefix's lines were already
+	// counted, so replay continues the numbering.
 }
 
 // Abort discards this session without marking the shard complete. Lines already

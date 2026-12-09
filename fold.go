@@ -44,12 +44,13 @@ func (a *Aggregator) fold(rec *lineRec, pos position) error {
 
 	// Failure: only ids that never succeed report one, and then the
 	// latest-ranked (greatest position) failure is the answer. A success
-	// already present makes failures irrelevant, and pos==0 means no winner
-	// is stored yet.
+	// already present makes failures irrelevant.
 	if s.flags.get(idx)&flagSuccess != 0 {
 		return nil
 	}
-	if s.pos.get(idx) != 0 && !positionLess(p, s.pos.get(idx)) {
+	// Keep the greatest position: replace the stored failure only when the new
+	// one ranks later (pos==0 means nothing is stored yet).
+	if s.pos.get(idx) != 0 && !positionLess(s.pos.get(idx), p) {
 		return nil
 	}
 	return s.setWinner(idx, p, rec, 0, 0, a.spool)
