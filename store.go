@@ -103,11 +103,14 @@ type arena struct {
 	fill   int
 }
 
+// add copies id and returns its offset+1. ids are stored without a terminator;
+// the caller keeps their length in a parallel column.
 func (a *arena) add(id []byte) uint32 {
-	if len(id)+1 > arenaSize {
+	n := len(id)
+	if n > arenaSize {
 		return 0
 	}
-	if len(a.blocks) == 0 || a.fill+len(id)+1 > arenaSize {
+	if len(a.blocks) == 0 || a.fill+n > arenaSize {
 		if len(a.blocks) >= arenaMax {
 			return 0
 		}
@@ -119,37 +122,27 @@ func (a *arena) add(id []byte) uint32 {
 	if off >= 0xfffffffe {
 		return 0
 	}
-	blk := a.blocks[blkIdx]
-	copy(blk[a.fill:], id)
-	a.fill += len(id)
-	blk[a.fill] = 0
-	a.fill++
+	copy(a.blocks[blkIdx][a.fill:], id)
+	a.fill += n
 	return off + 1
 }
 
-func (a *arena) equal(off0 uint32, id []byte) bool {
+// equal reports whether the stored id at off0, of length n, equals id.
+func (a *arena) equal(off0 uint32, n int, id []byte) bool {
 	blk, start := a.span(off0)
-	if blk == nil || start+len(id) >= len(blk) {
+	if blk == nil || start+n > len(blk) || len(id) != n {
 		return false
 	}
-	for i := 0; i < len(id); i++ {
-		if blk[start+i] != id[i] {
-			return false
-		}
-	}
-	return blk[start+len(id)] == 0
+	return bytesEqual(blk[start:start+n], id)
 }
 
-func (a *arena) bytes(off0 uint32) []byte {
+// bytes returns the stored id at off0 of length n.
+func (a *arena) bytes(off0 uint32, n int) []byte {
 	blk, start := a.span(off0)
-	if blk == nil {
+	if blk == nil || start+n > len(blk) {
 		return nil
 	}
-	i := start
-	for blk[i] != 0 {
-		i++
-	}
-	return blk[start:i]
+	return blk[start : start+n]
 }
 
 func (a *arena) span(off0 uint32) ([]byte, int) {

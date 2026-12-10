@@ -1,6 +1,7 @@
 package batchsum
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -14,7 +15,8 @@ type spool struct {
 	mu  sync.Mutex
 	dir string
 	own bool
-	w   *os.File
+	f   *os.File // the backing file
+	w   *bufio.Writer
 	rc  *os.File
 	end int64
 }
@@ -74,7 +76,8 @@ func finishOpenSpool(f *os.File, own bool) (*spool, func() error, error) {
 		}
 		return nil, nil, fmt.Errorf("batchsum: stat spool: %w", err)
 	}
-	sp := &spool{dir: dirOf(name), own: own, w: f, rc: rc, end: st.Size()}
+	sp := &spool{dir: dirOf(name), own: own, f: f, rc: rc, end: st.Size(),
+		w: bufio.NewWriterSize(f, 1<<20)}
 	cleanup := func() error {
 		var first error
 		if err := f.Close(); err != nil {
@@ -113,26 +116,47 @@ func (s *spool) put(p []byte) (int64, error) {
 	return off, nil
 }
 
-// get reads back a spooled payload.
+// get reads back a spooled payload. Bytes still buffered by the writer are
+// flushed first so a payload is readable the moment it was put.
 func (s *spool) get(off int64, n int) ([]byte, error) {
+	s.mu.Lock()
+	if s.w != nil {
+		if err := s.w.Flush(); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+	}
+	s.mu.Unlock()
 	out := make([]byte, n)
 	_, err := io.ReadFull(io.NewSectionReader(s.rc, off, int64(n)), out)
 	return out, err
 }
 
-// size is the number of bytes spooled.
+// size is the number of bytes spooled (including any buffered bytes).
 func (s *spool) size() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.end
 }
 
-func (s *spool) flush() error { return nil }
+func (s *spool) flush() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.w == nil {
+		return nil
+	}
+	return s.w.Flush()
+}
 
 // copyTo copies the current spool contents to path.
 func (s *spool) copyTo(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.w != nil {
+		if err := s.w.Flush(); err != nil {
+			return err
+		}
+	}
 	out, err := os.Create(path)
 	if err != nil {
 		return err
@@ -148,14 +172,28 @@ func (s *spool) copyTo(path string) error {
 func (s *spool) sync() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.w.Sync()
+	if s.w != nil {
+		if err := s.w.Flush(); err != nil {
+			return err
+		}
+	}
+	return s.f.Sync()
 }
 
 func (s *spool) close() error {
-	if s.w == nil {
+	if s.f == nil {
 		return nil
 	}
-	err := s.w.Close()
+	var first error
+	if s.w != nil {
+		if err := s.w.Flush(); err != nil {
+			first = err
+		}
+	}
+	if err := s.f.Close(); err != nil && first == nil {
+		first = err
+	}
+	s.f = nil
 	s.w = nil
-	return err
+	return first
 }

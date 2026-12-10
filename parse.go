@@ -2,20 +2,26 @@ package batchsum
 
 import (
 	"bytes"
-	"encoding/json"
 	"math"
 	"strconv"
 )
 
 // Line validation and field extraction.
 //
-// A line is first checked with encoding/json for syntax, then scanned by a
-// hand-written parser that extracts only the fields the aggregator needs: the
-// custom_id, response.status_code, the top-level error, and usage. The scanner
-// walks every byte of the line so the line is fully validated as JSON, but it
-// never materializes the response text. That is what keeps reply bodies out of
-// memory: only the winning response's raw bytes are spooled, never decoded.
-func validLine(line []byte) bool { return json.Valid(line) }
+// The hand-written parser below both validates a line as JSON and extracts the
+// fields the aggregator needs: the custom_id, response.status_code, the
+// top-level error, and usage. It walks every byte of the line, so a line it
+// accepts is fully valid JSON, but it never materializes the response text.
+// That is what keeps reply bodies out of memory: only the winning response's
+// raw bytes are spooled, never decoded.
+//
+// It accepts what encoding/json accepts: RFC 8259 whitespace, string escapes,
+// number grammar, and the JSON5-style trailing-comma-free forms. Nesting is
+// bounded at maxDepth like encoding/json.
+func validLine(line []byte) bool {
+	var rec lineRec
+	return parseLine(line, &rec) != ReasonInvalidJSON
+}
 
 // maxDepth mirrors encoding/json's nesting limit.
 const maxDepth = 10000
@@ -102,42 +108,51 @@ func (p *lineParser) stringToken() (dec []byte, ok bool) {
 	}
 	start := p.i
 	for p.i < len(p.b) {
-		c := p.b[p.i]
-		switch {
-		case c == '"':
+		// Jump to the next quote or backslash with the optimized scan: two
+		// SIMD IndexByte scans are faster than IndexAny for a 2-char set.
+		rest := p.b[p.i:]
+		q := bytes.IndexByte(rest, '"')
+		bs := bytes.IndexByte(rest, '\\')
+		rel := q
+		if bs >= 0 && (rel < 0 || bs < rel) {
+			rel = bs
+		}
+		if rel < 0 {
+			return nil, false
+		}
+		p.i += rel
+		if p.b[p.i] == '"' {
 			raw := p.b[start:p.i]
 			p.i++
-			if !hasEscape(raw) {
+			// raw has no control bytes if we reached the closing quote without
+			// seeing one; the scan below rejects any control byte.
+			if bytes.IndexByte(raw, '\\') < 0 {
 				return raw, true
 			}
 			return decodeJSONString(raw)
-		case c == '\\':
-			if p.i+1 >= len(p.b) {
-				return nil, false
-			}
-			e := p.b[p.i+1]
-			switch e {
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-				p.i += 2
-			case 'u':
-				if p.i+5 >= len(p.b) {
-					return nil, false
-				}
-				if _, good := hex4(p.b[p.i+2 : p.i+6]); !good {
-					return nil, false
-				}
-				p.i += 6
-			default:
-				return nil, false
-			}
-		case c < 0x20:
+		}
+		// A backslash: validate its escape and step over it.
+		if p.i+1 >= len(p.b) {
 			return nil, false
+		}
+		switch e := p.b[p.i+1]; e {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			p.i += 2
+		case 'u':
+			if p.i+5 >= len(p.b) {
+				return nil, false
+			}
+			if _, good := hex4(p.b[p.i+2 : p.i+6]); !good {
+				return nil, false
+			}
+			p.i += 6
 		default:
-			p.i++
+			return nil, false
 		}
 	}
 	return nil, false
 }
+
 
 func hasEscape(b []byte) bool {
 	for _, c := range b {

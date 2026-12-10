@@ -1,6 +1,9 @@
 package batchsum
 
-import "fmt"
+import (
+	"bytes"
+	"fmt"
+)
 
 // Shard consumes one shard's byte stream in arbitrary chunks.
 //
@@ -79,60 +82,73 @@ func (s *Shard) Write(chunk []byte) error {
 
 func (s *Shard) consume(chunk []byte) error {
 	for len(chunk) > 0 {
-		if len(s.buf) == 0 {
-			start := s.pos
-			idx := indexByte(chunk, '\n')
-			if idx >= 0 {
-				line := chunk[:idx]
-				s.pos += int64(idx + 1)
-				chunk = chunk[idx+1:]
-				if len(line) > MaxLineBytes {
-					s.emitDiag(start, ReasonLineTooLong)
-					continue
+		if len(s.buf) != 0 {
+			// Continue a line split across chunks.
+			start := s.pos - int64(len(s.buf))
+			idx := bytes.IndexByte(chunk, '\n')
+			if idx < 0 {
+				s.buf = append(s.buf, chunk...)
+				s.pos += int64(len(chunk))
+				if len(s.buf) > MaxLineBytes+1 {
+					s.oversize = true
+					s.oversizeOff = start
+					s.buf = s.buf[:0]
 				}
-				if err := s.foldLine(line, start); err != nil {
-					return err
-				}
+				return nil
+			}
+			s.buf = append(s.buf, chunk[:idx]...)
+			s.pos += int64(idx + 1)
+			chunk = chunk[idx+1:]
+			line := s.buf
+			if len(line) > MaxLineBytes {
+				s.buf = s.buf[:0]
+				s.emitDiag(start, ReasonLineTooLong)
 				continue
 			}
-			// No newline left. Keep the tail unless it is already too long.
-			if len(chunk) > MaxLineBytes+1 {
-				s.oversize = true
-				s.oversizeOff = start
+			err := s.foldLine(line, start)
+			s.buf = s.buf[:0]
+			if err != nil {
+				return err
+			}
+			continue
+		}
+
+		// No partial line: scan the whole remaining chunk once for newlines,
+		// folding each line in place. This walks each byte of the chunk exactly
+		// once rather than once per line.
+		base := len(chunk)
+		_ = base
+		consumed := 0
+		for consumed < len(chunk) {
+			rest := chunk[consumed:]
+			idx := bytes.IndexByte(rest, '\n')
+			if idx < 0 {
+				// Tail without a newline: buffer it for the next chunk.
+				start := s.pos + int64(consumed)
+				tail := rest
+				if len(tail) > MaxLineBytes+1 {
+					s.oversize = true
+					s.oversizeOff = start
+				} else {
+					s.buf = append(s.buf[:0], tail...)
+				}
 				s.pos += int64(len(chunk))
 				return nil
 			}
-			s.buf = append(s.buf, chunk...)
-			s.pos += int64(len(chunk))
-			return nil
-		}
-		// Continue a line split across chunks.
-		start := s.pos - int64(len(s.buf))
-		idx := indexByte(chunk, '\n')
-		if idx < 0 {
-			s.buf = append(s.buf, chunk...)
-			s.pos += int64(len(chunk))
-			if len(s.buf) > MaxLineBytes+1 {
-				s.oversize = true
-				s.oversizeOff = start
-				s.buf = s.buf[:0]
+			lineStart := s.pos + int64(consumed)
+			line := rest[:idx]
+			consumed += idx + 1
+			if len(line) > MaxLineBytes {
+				s.emitDiag(lineStart, ReasonLineTooLong)
+				continue
 			}
-			return nil
+			if err := s.foldLine(line, lineStart); err != nil {
+				s.pos += int64(consumed)
+				return err
+			}
 		}
-		s.buf = append(s.buf, chunk[:idx]...)
-		s.pos += int64(idx + 1)
-		chunk = chunk[idx+1:]
-		line := s.buf
-		if len(line) > MaxLineBytes {
-			s.buf = s.buf[:0]
-			s.emitDiag(start, ReasonLineTooLong)
-			continue
-		}
-		err := s.foldLine(line, start)
-		s.buf = s.buf[:0]
-		if err != nil {
-			return err
-		}
+		s.pos += int64(len(chunk))
+		return nil
 	}
 	return nil
 }
@@ -148,18 +164,18 @@ func (s *Shard) emitDiag(offset int64, reason Reason) {
 func (s *Shard) foldLine(line []byte, start int64) error {
 	s.lineNo++
 	var rec lineRec
-	var err error
-	switch {
-	case !validLine(line):
-		s.agg.onDiag(Diag{Shard: s.index, Line: s.lineNo, Offset: start, Reason: ReasonInvalidJSON})
-	default:
-		if reason := parseLine(line, &rec); reason != "" {
-			s.agg.onDiag(Diag{Shard: s.index, Line: s.lineNo, Offset: start, Reason: reason})
-			break
+	reason := parseLine(line, &rec)
+	// ReasonInvalidJSON means the bytes are not valid JSON at all; the other
+	// reasons mean the line is valid JSON but lacks a usable custom_id.
+	if reason != "" {
+		s.agg.onDiag(Diag{Shard: s.index, Line: s.lineNo, Offset: start, Reason: reason})
+		if end := start + int64(len(line)) + 1; end > s.st.processed {
+			s.st.processed = end
+			s.st.lineNo = s.lineNo
 		}
-		err = s.agg.fold(&rec, position{shard: int64(s.index), line: s.lineNo})
+		return nil
 	}
-	if err != nil {
+	if err := s.agg.fold(&rec, position{shard: int64(s.index), line: s.lineNo}); err != nil {
 		return err
 	}
 	if end := start + int64(len(line)) + 1; end > s.st.processed {
@@ -215,11 +231,4 @@ func (s *Shard) Abort() {
 	s.oversize = false
 }
 
-func indexByte(b []byte, c byte) int {
-	for i := 0; i < len(b); i++ {
-		if b[i] == c {
-			return i
-		}
-	}
-	return -1
-}
+func indexByte(b []byte, c byte) int { return bytes.IndexByte(b, c) }

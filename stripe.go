@@ -41,6 +41,7 @@ type stripe struct {
 	pay    colI64 // spool offset of the winner's payload
 	payLen colU32 // payload length
 	off    colU32 // arena offset+1; 0 when flagBigID
+	idLen  colU32 // id length in bytes
 	status colI32 // winner's status code
 	flags  colU8
 
@@ -63,14 +64,17 @@ func (s *stripe) idAt(idx int) []byte {
 	if s.flags.get(idx)&flagBigID != 0 {
 		return s.bigIDs[uint32(idx)]
 	}
-	return s.ar.bytes(s.off.get(idx))
+	return s.ar.bytes(s.off.get(idx), int(s.idLen.get(idx)))
 }
 
 func (s *stripe) idEquals(idx int, id []byte) bool {
 	if s.flags.get(idx)&flagBigID != 0 {
 		return bytesEqual(s.bigIDs[uint32(idx)], id)
 	}
-	return s.ar.equal(s.off.get(idx), id)
+	if int(s.idLen.get(idx)) != len(id) {
+		return false
+	}
+	return s.ar.equal(s.off.get(idx), len(id), id)
 }
 
 func (s *stripe) lookup(h uint64, id []byte) int {
@@ -120,6 +124,7 @@ func (s *stripe) insert(h uint64, id []byte) int {
 	s.pay.push(-1)
 	s.payLen.push(0)
 	s.off.push(off)
+	s.idLen.push(uint32(len(id)))
 	s.status.push(0)
 	s.flags.push(flags)
 	s.n++
